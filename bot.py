@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timedelta, timezone
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,8 @@ HELP = ('Kirim ZIP, 7z, RAR, TAR atau arsip terkompresi (maks. 2.000 MB).\n'
         'Jika ada password bawaan, bot mencobanya sebelum meminta password di chat.\n'
         'Caption password: KATA_SANDI tetap bisa digunakan. Enkripsi RAR tertentu belum didukung.\n'
         '/status — lihat proses\n/cancel — hentikan proses\n'
+        '/mode laptop atau /mode telegram — pilih tujuan arsip berikutnya\n'
+        '/hasil — daftar folder WinSCP yang tersedia\n'
         'Hasil di atas 2.000 MB dibagi menjadi file .part001 dan seterusnya.')
 
 
@@ -95,6 +98,7 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     started: float = field(default_factory=time.monotonic)
     phase: str = 'Menunggu unduhan'
+    mode: str = 'telegram'
     thread: threading.Thread | None = None
     waiting_password: bool = False
     password_value: str | None = field(default=None, repr=False)
@@ -104,9 +108,10 @@ class Job:
 
 class Bot:
     def __init__(self, api, owner, workdir=Path('/work'), cache=Path('/var/lib/telegram-bot-api'),
-                 *, default_password=None):
+                 *, default_password=None, downloads=None):
         self.api, self.owner = api, int(owner)
         self.default_password = default_password
+        self.downloads = Path(downloads) if downloads else None
         self.workdir, self.cache = Path(workdir), Path(cache)
         self.bot_key = getattr(api, 'token', '123')
         self.workdir.mkdir(parents=True, exist_ok=True)
@@ -117,8 +122,14 @@ class Bot:
         state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self.offset = int(state.get('offset', 0))
         self.interrupted = bool(state.get('active'))
+        self.mode = 'laptop' if state.get('mode') == 'laptop' else 'telegram'
         self.job = None
         self.stopping = threading.Event()
+        if self.downloads:
+            for child in (self.downloads / 'staging').iterdir():
+                if re.fullmatch('[0-9a-f]{32}', child.name) and not child.is_symlink() and child.is_dir():
+                    shutil.rmtree(child)
+            self.clean_downloads()
         for child in self.jobsdir.iterdir():
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
@@ -129,13 +140,24 @@ class Bot:
         with self.state_lock:
             if offset is not None:
                 self.offset = offset
-            state = {'offset': self.offset, 'active': bool(self.job) if active is None else active}
+            state = {'offset': self.offset, 'mode': self.mode, 'active': bool(self.job) if active is None else active}
             temporary = self.state_path.with_suffix('.tmp')
             temporary.write_text(json.dumps(state))
             os.replace(temporary, self.state_path)
 
     def say(self, text):
         return self.api.call('sendMessage', chat_id=self.owner, text=str(text)[:3800])
+
+    def published(self):
+        for path in (self.downloads / 'public' / 'hasil').iterdir():
+            match = re.fullmatch(r'([0-9]{10})-([0-9a-f]{32})', path.name)
+            if match and not path.is_symlink() and path.is_dir():
+                yield path, int(match[1]) + 86400
+
+    def clean_downloads(self):
+        for path, expiry in self.published():
+            if expiry <= time.time():
+                shutil.rmtree(path)
 
     def notify(self, text):
         try:
@@ -177,6 +199,28 @@ class Bot:
             return
         text = message.get('text', '').strip()
         command = text.split(maxsplit=1)[0].split('@')[0] if text else ''
+        if command == '/mode':
+            args = text.split()[1:]
+            if not args:
+                self.say(f'Mode aktif: {self.mode}. Pilih /mode laptop atau /mode telegram.')
+            elif args not in (['laptop'], ['telegram']):
+                self.say('Pilih /mode laptop atau /mode telegram.')
+            elif args == ['laptop'] and not self.downloads:
+                self.say('Siapkan akses WinSCP pada VPS dulu. Lihat panduan mode laptop di README.')
+            else:
+                with self.state_lock:
+                    self.mode = args[0]
+                    self.save_state()
+                self.say(f'Mode untuk arsip berikutnya: {self.mode}.')
+            return
+        if command == '/hasil':
+            paths = sorted((p.name for p, expires in self.published() if expires > time.time()),
+                           reverse=True) if self.downloads else []
+            if not paths:
+                self.say('Belum ada hasil yang tersedia untuk WinSCP.')
+            for i in range(0, len(paths), 60):
+                self.say('\n'.join('/hasil/' + name for name in paths[i:i + 60]))
+            return
         if command in ['/start', '/help']:
             self.say(HELP)
             return
@@ -215,7 +259,7 @@ class Bot:
             self.say('Ukuran arsip harus diketahui dan maksimal 2.000 MB per file.')
             return
         name = str(document.get('file_name', 'arsip'))[:150].replace('\n', ' ')
-        job = Job(name)
+        job = Job(name, mode=self.mode)
         self.job = job
         self.save_state()
         job.thread = threading.Thread(target=self.work, args=(job, message), daemon=True)
@@ -254,7 +298,8 @@ class Bot:
         with report.open('wb') as report_file:
             child = subprocess.Popen([sys.executable, str(Path(__file__).with_name('extractor.py')),
                                       str(source), str(output)], stdin=subprocess.PIPE,
-                                      stdout=report_file, stderr=subprocess.DEVNULL, env=env)
+                                      stdout=report_file, stderr=subprocess.DEVNULL, env=env,
+                                      umask=0o022 if job.mode == 'laptop' else -1)
             try:
                 try:
                     with child.stdin as config:
@@ -316,7 +361,14 @@ class Bot:
         output, parts = directory / 'output', directory / 'parts'
         source, sent = None, 0
         try:
-            directory.mkdir()
+            if job.mode == 'laptop':
+                if not self.downloads:
+                    raise APIError('Penyimpanan WinSCP belum terpasang. Gunakan /mode telegram atau pasang kembali penyimpanan.')
+                directory = self.downloads / 'staging' / directory.name
+                output = directory / 'output'
+                if shutil.disk_usage(directory.parent).free < MIN_FREE:
+                    raise APIError('Ruang bebas di penyimpanan WinSCP kurang dari 10 GB.')
+            directory.mkdir(mode=0o700)
             if shutil.disk_usage(self.workdir).free < MIN_FREE + MAX_INPUT:
                 raise APIError('Ruang penyimpanan bebas perlu minimal 12 GB untuk mulai.')
             self.notify(f'Mengunduh {job.name}…')
@@ -336,6 +388,17 @@ class Bot:
             files = sorted(p for p in output.rglob('*') if p.is_file())
             if not files:
                 raise APIError('Arsip tidak berisi file biasa yang dapat dikirim.')
+            if job.mode == 'laptop':
+                size = sum(path.stat().st_size for path in files)
+                if job.cancel.is_set() or self.stopping.is_set():
+                    raise APIError('Proses dibatalkan.')
+                now = int(time.time())
+                name = f'{now}-{directory.name}'
+                output.rename(self.downloads / 'public' / 'hasil' / name)
+                expiry = datetime.fromtimestamp(now + 86400, timezone(timedelta(hours=8)))
+                self.notify(f'Hasil siap diunduh: {job.name}\n{len(files)} file, {size:,} byte\n'
+                            f'WinSCP: /hasil/{name}\nTersedia sampai {expiry:%d-%m-%Y %H:%M} WITA.')
+                return
             def cancelled():
                 return job.cancel.is_set() or self.stopping.is_set()
 
@@ -396,7 +459,11 @@ class Bot:
         self.notify('Bot siap.\n' + ('Proses sebelum restart terhenti; kirim ulang arsip.\n' if self.interrupted else '') + HELP)
         self.save_state()
         next_cleanup = time.monotonic() + 3600
+        next_download_cleanup = time.monotonic() + 900
         while not self.stopping.is_set():
+            if self.downloads and time.monotonic() >= next_download_cleanup:
+                self.clean_downloads()
+                next_download_cleanup = time.monotonic() + 900
             try:
                 updates = self.api.call('getUpdates', offset=self.offset, timeout=25,
                                         allowed_updates=['message'], request_timeout=35)
@@ -424,7 +491,8 @@ def main():
     owner = os.environ.get('OWNER_ID', '')
     if not token or not owner.isdigit():
         raise SystemExit('Konfigurasi belum lengkap. Jalankan panduan setup terlebih dahulu.')
-    bot = Bot(TelegramAPI(token), int(owner), default_password=os.environ.get('DEFAULT_ARCHIVE_PASSWORD'))
+    bot = Bot(TelegramAPI(token), int(owner), default_password=os.environ.get('DEFAULT_ARCHIVE_PASSWORD'),
+              downloads=os.environ.get('DOWNLOAD_ROOT'))
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: bot.stopping.set())
     try:

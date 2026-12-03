@@ -1,5 +1,7 @@
 # Ekstrak Pribadi
 
+Untuk mengambil hasil langsung ke laptop Windows, ikuti [panduan WinSCP di Debian 13](docs/winscp.md).
+
 Bot Telegram untuk mengekstrak arsip melalui chat pribadi. Kirim arsip ke bot,
 lalu bot mengunduh, mengekstrak, dan mengirim kembali file hasilnya.
 Akses dibatasi untuk satu akun pemilik.

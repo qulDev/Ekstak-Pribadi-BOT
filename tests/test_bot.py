@@ -108,6 +108,54 @@ class BotTests(unittest.TestCase):
         self.assertFalse(list((self.bot.workdir / 'jobs').iterdir()))
         self.assertIsNone(self.bot.job)
 
+    def laptop_bot(self):
+        downloads = self.root / 'downloads'
+        (downloads / 'staging').mkdir(parents=True, exist_ok=True)
+        (downloads / 'public' / 'hasil').mkdir(parents=True, exist_ok=True)
+        return Bot(self.api, 42, self.bot.workdir, self.cache, downloads=downloads)
+
+    def test_laptop_job_keeps_original_files_and_snapshots_mode(self):
+        self.bot = self.laptop_bot()
+        with zipfile.ZipFile(self.source, 'w') as archive:
+            for i in range(31):
+                archive.writestr(f'photos/{i}.jpg', b'original')
+        self.bot.handle(self.msg(text='/mode laptop'))
+        self.bot = self.laptop_bot()
+        with patch('threading.Thread.start'):
+            self.bot.handle(self.msg())
+        job = self.bot.job
+        self.bot.handle(self.msg(text='/mode telegram'))
+        with patch('bot.MIN_FREE', 0):
+            self.bot.work(job, self.msg())
+        [(folder, expiry)] = self.bot.published()
+        self.assertEqual(len(list(folder.rglob('*.jpg'))), 31)
+        self.assertEqual((folder / 'photos/30.jpg').read_bytes(), b'original')
+        self.assertIn('31 file', self.api.calls[-1][1]['text'])
+        self.assertIn('WITA', self.api.calls[-1][1]['text'])
+        self.assertFalse(any(m in {'sendDocument', 'sendPhoto', 'sendVideo'} for m, _ in self.api.calls))
+        self.assertFalse(any((self.bot.downloads / 'staging').iterdir()))
+        self.bot.handle(self.msg(text='/hasil'))
+        self.assertIn('/hasil/' + folder.name, self.api.calls[-1][1]['text'])
+        unrelated = folder.parent / 'pribadi'
+        unrelated.mkdir()
+        with patch('bot.time.time', return_value=expiry):
+            self.bot = self.laptop_bot()
+        self.assertFalse(folder.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(self.bot.mode, 'telegram')
+
+    def test_failed_laptop_job_publishes_nothing(self):
+        self.bot = self.laptop_bot()
+        with zipfile.ZipFile(self.source, 'w') as archive:
+            archive.writestr('valid.txt', b'partial')
+            archive.writestr('../outside', b'invalid')
+        self.bot.job = Job('input.zip', mode='laptop')
+        with patch('bot.MIN_FREE', 0):
+            self.bot.work(self.bot.job, self.msg())
+        self.assertIn('tidak aman', self.api.calls[-1][1]['text'])
+        self.assertEqual(list(self.bot.published()), [])
+        self.assertFalse(any((self.bot.downloads / 'staging').iterdir()))
+
     def test_large_archive_uses_one_upload_and_returns_a_zip(self):
         expected = {f'folder-{i}/file.txt': f'isi {i}'.encode() for i in range(301)}
         with zipfile.ZipFile(self.source, 'w') as archive:

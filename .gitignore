@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 .setup-complete
+compose.override.yaml
 .venv/
 __pycache__/
 *.pyc

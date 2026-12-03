@@ -1,0 +1,10 @@
+services:
+  bot:
+    environment:
+      DOWNLOAD_ROOT: /downloads
+    volumes:
+      - type: bind
+        source: /srv/ekstrak-pribadi
+        target: /downloads
+        bind:
+          create_host_path: false
