@@ -96,7 +96,7 @@ docker build -t ekstrak-pribadi:local .
 docker run --rm --network none ekstrak-pribadi:local python -m unittest discover -s tests -v
 ```
 
-**Pemeriksaan terakhir: 62 tes lulus.** Cakupan meliputi ekstraksi ZIP/TAR.GZ/7z,
+**Pemeriksaan terakhir: 65 tes lulus.** Cakupan meliputi ekstraksi ZIP/TAR.GZ/7z,
 penolakan traversal/link, batas byte aktual, pemecahan file, pengemasan ZIP, akses pemilik,
 pembatalan, pembersihan, dialog password, dekripsi nyata, pemilihan media/fallback,
 HTTP simulasi, dan wizard. Lihat bukti serta batas
@@ -158,6 +158,7 @@ mengisi `.env` manual saja tidak mendaftarkan pemilik atau memindahkan Bot API.
 | `TELEGRAM_API_ID` | ID aplikasi untuk Local Bot API |
 | `TELEGRAM_API_HASH` | Hash aplikasi untuk Local Bot API |
 | `OWNER_ID` | ID numerik pemilik yang didaftarkan wizard |
+| `DEFAULT_ARCHIVE_PASSWORD` | Password bawaan arsip, opsional |
 
 ## Penggunaan
 
@@ -193,17 +194,27 @@ terpecah karena terlalu besar tetap perlu digabungkan dahulu.
 
 ### Password arsip dan percobaan ulang
 
-Kirim arsip seperti biasa. Jika memerlukan password, bot akan meminta Anda
-mengirim password sebagai pesan teks di chat pribadi yang sama. Password tidak
-ditampilkan ulang oleh bot. Setelah password salah, bot meminta percobaan lain;
-arsip yang sudah diunduh tetap dipakai, sehingga tidak perlu dikirim ulang.
+Untuk arsip yang sering memakai password yang sama, tambahkan satu baris di
+`.env` pada VPS dan pakai tanda kutip tunggal agar karakter seperti `$` tetap literal:
+
+```dotenv
+DEFAULT_ARCHIVE_PASSWORD='gantikan dengan password kamu'
+```
+
+Terapkan perubahan dengan `docker compose up -d --no-deps --force-recreate bot`
+saat bot sedang kosong. Kosongkan nilai untuk menonaktifkan password bawaan.
+
+Bot mencoba password bawaan sekali saat mendeteksi arsip terkunci. Password yang
+diberikan lewat caption berlaku untuk arsip itu dan mengesampingkan password
+bawaan. Jika password tidak cocok atau belum tersedia, bot meminta password di
+chat pribadi. Arsip yang sudah diunduh dipakai untuk percobaan berikutnya.
 
 - Kirim `/cancel` kapan saja untuk membatalkan dan membersihkan file sementara.
 - `/status` tetap bisa digunakan ketika bot menunggu password.
 - Tidak ada jawaban selama 10 menit: pekerjaan dibatalkan dan file dibersihkan.
 - Arsip lain ditolak selama pekerjaan masih aktif. Hasil parsial dari percobaan
   gagal dibersihkan dan tidak dikirim ke Telegram.
-- Setelah restart, pekerjaan/password tidak dipulihkan; kirim ulang arsip.
+- Setelah restart, kirim ulang arsip jika pekerjaan belum selesai.
 - Password melalui chat dipakai persis seperti teks yang dikirim, termasuk spasi.
   `/start`, `/help`, `/status`, dan `/cancel` tetap merupakan perintah bot.
 
@@ -219,9 +230,9 @@ kompresi/enkripsi lain, terutama varian RAR, tetap bergantung dukungan pustaka.
 Arsip terenkripsi yang rusak dapat menghasilkan error seperti password salah;
 gunakan `/cancel` jika beberapa password yang benar tetap ditolak.
 
-Password hanya dipakai sementara di memori, tidak disimpan ke `.env`, log, atau
-berkas state pekerjaan. Pesan password dan
-caption tetap berada dalam riwayat chat Telegram dan tidak dihapus otomatis.
+Password bawaan disimpan di `.env` pribadi VPS. Password dari chat atau caption
+dipakai sementara di memori bot. Bot tidak menulis password ke log atau state
+pekerjaan. Pesan password dan caption tetap berada dalam riwayat chat Telegram.
 
 ### ZIP hasil otomatis
 

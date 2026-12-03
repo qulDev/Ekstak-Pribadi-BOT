@@ -30,6 +30,7 @@ HELP = ('Kirim ZIP, 7z, RAR, TAR atau arsip terkompresi (maks. 2.000 MB).\n'
         'Batas hasil: 20 GB, 10.000 file, dan 30.000 entri termasuk folder.\n'
         'Arsip di dalam arsip tidak diekstrak ulang.\n'
         'Jika arsip terkunci, bot meminta password di chat. Salah? Coba lagi atau /cancel.\n'
+        'Jika ada password bawaan, bot mencobanya sebelum meminta password di chat.\n'
         'Caption password: KATA_SANDI tetap bisa digunakan. Enkripsi RAR tertentu belum didukung.\n'
         '/status — lihat proses\n/cancel — hentikan proses\n'
         'Hasil di atas 2.000 MB dibagi menjadi file .part001 dan seterusnya.')
@@ -102,8 +103,10 @@ class Job:
 
 
 class Bot:
-    def __init__(self, api, owner, workdir=Path('/work'), cache=Path('/var/lib/telegram-bot-api')):
+    def __init__(self, api, owner, workdir=Path('/work'), cache=Path('/var/lib/telegram-bot-api'),
+                 *, default_password=None):
         self.api, self.owner = api, int(owner)
+        self.default_password = default_password
         self.workdir, self.cache = Path(workdir), Path(cache)
         self.bot_key = getattr(api, 'token', '123')
         self.workdir.mkdir(parents=True, exist_ok=True)
@@ -302,7 +305,10 @@ class Bot:
             # No partial result is sent or retained while waiting for another password.
             if output.exists():
                 shutil.rmtree(output)
-            password = self.ask_password(job, retry=retry)
+            if not retry and self.default_password:
+                password = self.default_password
+            else:
+                password = self.ask_password(job, retry=retry)
             retry = True
 
     def work(self, job, message):
@@ -418,7 +424,7 @@ def main():
     owner = os.environ.get('OWNER_ID', '')
     if not token or not owner.isdigit():
         raise SystemExit('Konfigurasi belum lengkap. Jalankan panduan setup terlebih dahulu.')
-    bot = Bot(TelegramAPI(token), int(owner))
+    bot = Bot(TelegramAPI(token), int(owner), default_password=os.environ.get('DEFAULT_ARCHIVE_PASSWORD'))
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: bot.stopping.set())
     try:

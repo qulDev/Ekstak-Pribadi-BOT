@@ -44,6 +44,7 @@ services:
     environment:
       BOT_TOKEN: ${BOT_TOKEN:?Jalankan setup terlebih dahulu}
       OWNER_ID: ${OWNER_ID:?Jalankan setup terlebih dahulu}
+      DEFAULT_ARCHIVE_PASSWORD: ${DEFAULT_ARCHIVE_PASSWORD:-}
     depends_on:
       init:
         condition: service_completed_successfully

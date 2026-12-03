@@ -126,6 +126,7 @@ class PasswordDialogTests(unittest.TestCase):
         self.finish()
 
     def test_wrong_caption_password_can_be_corrected_in_chat(self):
+        self.bot.default_password = ' correct password '
         message = self.message()
         message['caption'] = 'password: wrong'
         self.bot.handle(message)
@@ -135,6 +136,28 @@ class PasswordDialogTests(unittest.TestCase):
         self.bot.handle(self.message(' correct password '))
         self.finish()
         self.assertEqual(sum(m == 'getFile' for m, _ in self.api.calls), 1)
+
+    def test_default_password_opens_archive_without_prompt(self):
+        self.bot = Bot(self.api, 42, self.root / 'work', self.root / 'cache',
+                       default_password=' correct password ')
+        self.bot.handle(self.message())
+        self.thread = self.bot.job.thread
+        self.finish()
+        self.assertEqual(sum(m == 'sendDocument' for m, _ in self.api.calls), 1)
+        texts = '\n'.join(p.get('text', '') for m, p in self.api.calls if m == 'sendMessage')
+        self.assertNotIn('Kirim password', texts)
+        self.assertNotIn(' correct password ', texts)
+
+    def test_wrong_default_password_falls_back_to_chat(self):
+        self.bot = Bot(self.api, 42, self.root / 'work', self.root / 'cache',
+                       default_password='wrong default')
+        self.start()
+        self.wait(lambda: any('belum cocok' in p.get('text', '') for _, p in self.api.calls))
+        self.bot.handle(self.message(' correct password '))
+        self.finish()
+        self.assertEqual(sum(m == 'getFile' for m, _ in self.api.calls), 1)
+        self.assertEqual(sum(m == 'sendDocument' for m, _ in self.api.calls), 1)
+        self.assertEqual(self.bot.default_password, 'wrong default')
 
 
 if __name__ == '__main__':
