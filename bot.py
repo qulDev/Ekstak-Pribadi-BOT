@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 
 from extractor import ArchiveRejected, iter_send_files, iter_zip_packages
@@ -25,9 +26,15 @@ MIN_FREE = 10_000_000_000
 EXTRACT_TIMEOUT = 3600
 PASSWORD_TIMEOUT = 600
 INDIVIDUAL_FILE_LIMIT = 30
+PHOTO_SUFFIXES = {'.jpg', '.jpeg', '.png', '.webp'}
+IMAGE_SUFFIXES = PHOTO_SUFFIXES | {'.gif', '.bmp', '.tif', '.tiff', '.heic', '.heif', '.avif'}
+PREVIEW_VIDEO_SUFFIXES = {'.mp4', '.m4v', '.mov'}
+VIDEO_SUFFIXES = PREVIEW_VIDEO_SUFFIXES | {'.mkv', '.avi', '.webm', '.wmv', '.flv', '.mpeg',
+                                         '.mpg', '.3gp', '.ts', '.m2ts'}
 HELP = ('Kirim ZIP, 7z, RAR, TAR atau arsip terkompresi (maks. 2.000 MB).\n'
         'Foto dan video yang didukung dikirim sebagai media dengan preview.\n'
-        f'Lebih dari {INDIVIDUAL_FILE_LIMIT} file hasil dikemas otomatis menjadi ZIP.\n'
+        f'Di mode Telegram, jika total hasil lebih dari {INDIVIDUAL_FILE_LIMIT} file, gambar dikemas '
+        'ke ZIP. Video dan file lain dikirim terpisah.\n'
         'Batas hasil: 20 GB, 10.000 file, dan 30.000 entri termasuk folder.\n'
         'Arsip di dalam arsip tidak diekstrak ulang.\n'
         'Jika arsip terkunci, bot meminta password di chat. Salah? Coba lagi atau /cancel.\n'
@@ -51,7 +58,7 @@ class TelegramAPI:
         self.token = token
         self.base = base.rstrip('/')
 
-    def call(self, method, request_timeout=65, **params):
+    def call(self, method, request_timeout=65, retry_wait=None, **params):
         data = urllib.parse.urlencode({k: json.dumps(v) if isinstance(v, (list, dict, bool)) else v
                                        for k, v in params.items()}).encode()
         request = urllib.request.Request(f'{self.base}/bot{self.token}/{method}', data=data)
@@ -78,8 +85,11 @@ class TelegramAPI:
                 if flood:
                     code = 429
                     retry = retry or int(flood[1])
-            if code == 429 and 0 < retry <= 60 and attempt < 3:
-                time.sleep(retry)
+            if code == 429 and retry > 0 and attempt < 3 and (retry_wait is not None or retry <= 60):
+                if retry_wait is None:
+                    time.sleep(retry)
+                elif retry_wait(retry):
+                    raise APIError('Proses dibatalkan.')
                 continue
             description = description.replace(self.token, '[token]')[:300]
             raise APIError(description, code, retry)
@@ -165,15 +175,17 @@ class Bot:
         except APIError:
             print('Notifikasi tidak terkirim; periksa koneksi Telegram.', flush=True)
 
-    def send_file(self, path: Path, caption: str):
+    def send_file(self, path: Path, caption: str, retry_wait=None):
         method, parameter = 'sendDocument', 'document'
         suffix, size = path.suffix.lower(), path.stat().st_size
-        if suffix in {'.jpg', '.jpeg', '.png', '.webp'} and 0 < size <= MAX_PHOTO:
+        if suffix in PHOTO_SUFFIXES and 0 < size <= MAX_PHOTO:
             method, parameter = 'sendPhoto', 'photo'
-        elif suffix in {'.mp4', '.m4v', '.mov'} and size > 0:
+        elif suffix in PREVIEW_VIDEO_SUFFIXES and size > 0:
             method, parameter = 'sendVideo', 'video'
         uri = path.as_uri()
         common = {'chat_id': self.owner, 'caption': caption, 'request_timeout': 3600}
+        if retry_wait is not None:
+            common['retry_wait'] = retry_wait
         try:
             self.api.call(method, **{parameter: uri}, **common)
         except APIError as exc:
@@ -402,38 +414,54 @@ class Bot:
             def cancelled():
                 return job.cancel.is_set() or self.stopping.is_set()
 
+            images = [path for path in files if path.suffix.lower() in IMAGE_SUFFIXES]
+            videos = [path for path in files if path.suffix.lower() in VIDEO_SUFFIXES]
+            others = [path for path in files if path.suffix.lower() not in IMAGE_SUFFIXES | VIDEO_SUFFIXES]
             bulk = len(files) > INDIVIDUAL_FILE_LIMIT
-            if bulk:
-                job.phase = 'Menyiapkan paket ZIP hasil'
-                self.notify(f'Ekstraksi selesai. Menyiapkan paket ZIP untuk {len(files)} file.')
-                outgoing = iter_zip_packages(files, output, parts, min_free=MIN_FREE, cancelled=cancelled)
-            else:
-                job.phase = f'Mengirim {len(files)} file'
-                self.notify(f'Ekstraksi selesai. Mengirim {len(files)} file.\n'
-                            'File di atas 2.000 MB akan dikirim sebagai beberapa bagian.')
-                outgoing = ((path, path.relative_to(output).as_posix()) for path in files)
-            with closing(outgoing):
-                for index, (path, caption) in enumerate(outgoing, 1):
+            package_images = bulk and bool(images)
+            job.phase = 'Menyiapkan ZIP gambar' if package_images else f'Mengirim {len(files)} file'
+            details = f'Menyiapkan ZIP untuk {len(images)} gambar.' if package_images else 'Mengirim file satu per satu.'
+            self.notify(f'Ekstraksi selesai. {len(files)} file\n'
+                        f'{len(images)} gambar, {len(videos)} video, {len(others)} file lain.\n{details}')
+            packages = iter_zip_packages(images if package_images else [], output, parts,
+                                         min_free=MIN_FREE, cancelled=cancelled)
+            individual = videos + others if bulk else files
+            originals = ((path, path.relative_to(output).as_posix()) for path in individual)
+            zip_count = video_index = images_sent_individually = 0
+            with closing(packages):
+                for path, caption in chain(packages, originals):
                     if cancelled():
                         raise APIError('Proses dibatalkan.')
+                    is_package = path.parent == parts
+                    suffix_type = path.suffix.lower()
+                    label = caption
+                    if suffix_type in VIDEO_SUFFIXES:
+                        video_index += 1
+                        label = f'video {video_index}/{len(videos)}'
                     with closing(iter_send_files(path, parts, min_free=MIN_FREE)) as transfers:
                         for send_path, suffix in transfers:
                             if cancelled():
                                 raise APIError('Proses dibatalkan.')
-                            label = caption if bulk else f'file {index}/{len(files)}'
                             job.phase = f'Mengirim {label}{suffix}'
-                            self.send_file(send_path, (caption + suffix)[:900])
+                            self.send_file(send_path, (caption + suffix)[:900], retry_wait=job.cancel.wait)
                             sent += 1
                             job.cancel.wait(1)
-                    if bulk:
-                        job.phase = 'Menyiapkan hasil berikutnya'
-            summary = f'{sent} kiriman untuk {len(files)} file' if bulk else f'{sent} file terkirim'
-            self.notify(f'Selesai. {summary}. File sementara dibersihkan.')
+                    if is_package:
+                        zip_count += 1
+                        job.phase = 'Menyiapkan ZIP gambar berikutnya'
+                    elif suffix_type in IMAGE_SUFFIXES:
+                        images_sent_individually += 1
+            summary = f'{len(images)} gambar, {len(videos)} video, {len(others)} file lain'
+            if zip_count:
+                packaged_count = len(images) - images_sent_individually
+                summary += f'. {zip_count} ZIP berisi {packaged_count} gambar'
+            self.notify(f'Selesai. {len(files)} file dalam {sent} kiriman. {summary}. '
+                        'File sementara dibersihkan.')
         except (APIError, ArchiveRejected) as exc:
-            self.notify(f'{exc}\nSudah terkirim: {sent} file. Anda dapat mengirim ulang arsip.')
+            self.notify(f'{exc}\nSudah terkirim: {sent} kiriman. Anda dapat mengirim ulang arsip.')
         except Exception:
             # Exception text can include paths containing bot tokens; keep logs generic.
-            self.notify(f'Proses gagal. Sudah terkirim: {sent} file. Kirim ulang arsip untuk mencoba lagi.')
+            self.notify(f'Proses gagal. Sudah terkirim: {sent} kiriman. Kirim ulang arsip untuk mencoba lagi.')
             print('Pekerjaan gagal; rincian yang dapat memuat rahasia tidak dicatat.', flush=True)
         finally:
             shutil.rmtree(directory, ignore_errors=True)

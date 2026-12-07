@@ -12,6 +12,7 @@ from urllib.request import url2pathname
 from unittest.mock import patch
 
 from bot import APIError, Bot, Job, TelegramAPI, allowed_cache_file
+from extractor import iter_send_files
 
 
 class FakeAPI:
@@ -156,31 +157,91 @@ class BotTests(unittest.TestCase):
         self.assertEqual(list(self.bot.published()), [])
         self.assertFalse(any((self.bot.downloads / 'staging').iterdir()))
 
-    def test_large_archive_uses_one_upload_and_returns_a_zip(self):
-        expected = {f'folder-{i}/file.txt': f'isi {i}'.encode() for i in range(301)}
+    def test_large_mixed_archive_packages_only_images(self):
+        expected = {f'folder-{i}/gambar.HEIC': f'isi {i}'.encode() for i in range(25)}
         with zipfile.ZipFile(self.source, 'w') as archive:
             for i in range(3001):
                 archive.writestr(f'folder-{i}/', b'')
             for name, data in expected.items():
                 archive.writestr(name, data)
+            for i in range(83):
+                archive.writestr(f'video-{i}.MP4', b'video')
+            archive.writestr('extra.mkv', b'video')
+            archive.writestr('readme.pdf', b'document')
 
         calls = self.api.call
         packages = []
 
         def capture(method, **params):
-            if method == 'sendDocument':
+            if method == 'sendDocument' and params['document'].endswith('/hasil-001.zip'):
                 path = Path(url2pathname(urlparse(params['document']).path))
                 with zipfile.ZipFile(path) as package:
                     packages.append({name: package.read(name) for name in package.namelist()})
             return calls(method, **params)
 
         self.bot.job = Job('large.zip')
-        with patch.object(self.api, 'call', side_effect=capture), patch('bot.MIN_FREE', 0):
+        with patch.object(self.api, 'call', side_effect=capture), patch('bot.MIN_FREE', 0), \
+                patch.object(self.bot.job.cancel, 'wait', return_value=False):
             self.bot.work(self.bot.job, self.msg())
         self.assertEqual(packages, [expected])
+        uploads = [(method, kw['caption']) for method, kw in self.api.calls
+                   if method in {'sendDocument', 'sendVideo', 'sendPhoto'}]
+        self.assertEqual(uploads, [('sendDocument', 'Paket ZIP 1/1'), ('sendDocument', 'extra.mkv')]
+                         + [('sendVideo', name) for name in sorted(f'video-{i}.MP4' for i in range(83))]
+                         + [('sendDocument', 'readme.pdf')])
         self.assertEqual(sum(method == 'getFile' for method, _ in self.api.calls), 1)
         self.assertFalse(self.source.exists())
         self.assertFalse(list(self.bot.jobsdir.iterdir()))
+
+    def test_file_count_boundary_and_video_only_archive(self):
+        for images, videos, photos_sent, packages in [(29, 1, 29, 0), (30, 1, 0, 1), (0, 110, 0, 0)]:
+            with self.subTest(images=images, videos=videos):
+                self.api.calls.clear()
+                with zipfile.ZipFile(self.source, 'w') as archive:
+                    for i in range(images):
+                        archive.writestr(f'{i}.jpg', b'photo')
+                    for i in range(videos):
+                        archive.writestr(f'{i}.mp4', b'video')
+                self.bot.job = Job('input.zip')
+                with patch('bot.MIN_FREE', 0), patch.object(self.bot.job.cancel, 'wait', return_value=False):
+                    self.bot.work(self.bot.job, self.msg())
+                methods = [method for method, _ in self.api.calls]
+                self.assertEqual(methods.count('sendPhoto'), photos_sent)
+                self.assertEqual(methods.count('sendVideo'), videos)
+                self.assertEqual(methods.count('sendDocument'), packages)
+
+    def test_cancel_during_video_delivery_stops_remaining_uploads(self):
+        with zipfile.ZipFile(self.source, 'w') as archive:
+            for i in range(31):
+                archive.writestr(f'{i:02}.mp4', b'video')
+        job = self.bot.job = Job('input.zip')
+        original_call = self.api.call
+
+        def call(method, **params):
+            if method == 'sendVideo':
+                job.cancel.set()
+            return original_call(method, **params)
+
+        with patch.object(self.api, 'call', side_effect=call), patch('bot.MIN_FREE', 0):
+            self.bot.work(job, self.msg())
+        self.assertEqual(sum(method == 'sendVideo' for method, _ in self.api.calls), 1)
+        self.assertIn('Sudah terkirim: 1 kiriman', self.api.calls[-1][1]['text'])
+        self.assertFalse(list(self.bot.jobsdir.iterdir()))
+
+    def test_oversized_video_is_sent_as_downloadable_parts(self):
+        with zipfile.ZipFile(self.source, 'w') as archive:
+            archive.writestr('video.mp4', b'123456789')
+
+        def split(path, scratch, *, min_free):
+            return iter_send_files(path, scratch, limit=6, part_size=5, min_free=min_free)
+
+        self.bot.job = Job('input.zip')
+        with patch('bot.iter_send_files', side_effect=split), patch('bot.MIN_FREE', 0), \
+                patch.object(self.bot.job.cancel, 'wait', return_value=False):
+            self.bot.work(self.bot.job, self.msg())
+        documents = [params['document'] for method, params in self.api.calls if method == 'sendDocument']
+        self.assertEqual([Path(urlparse(uri).path).suffix for uri in documents], ['.part001', '.part002'])
+        self.assertFalse(any(method == 'sendVideo' for method, _ in self.api.calls))
 
     def test_failed_progress_messages_do_not_abort_file_delivery(self):
         original_call = self.api.call
@@ -267,6 +328,19 @@ class BotTests(unittest.TestCase):
 
 
 class APITransportTests(unittest.TestCase):
+    def test_video_rate_limit_wait_can_be_cancelled(self):
+        rejection = io.BytesIO(b'{"ok":false,"error_code":429,"parameters":{"retry_after":75}}')
+        with patch('bot.urllib.request.urlopen', return_value=rejection) as open_url, \
+                patch('bot.time.sleep') as sleep, self.assertRaisesRegex(APIError, 'dibatalkan'):
+            waits = []
+            def cancel(delay):
+                waits.append(delay)
+                return True
+            TelegramAPI('123:SECRET').call('sendVideo', retry_wait=cancel, video='file:///work/next.mp4')
+        self.assertEqual(waits, [75])
+        open_url.assert_called_once()
+        sleep.assert_not_called()
+
     def test_rate_limit_in_bad_request_retries_same_upload(self):
         payload = {'ok': False, 'error_code': 400,
                    'description': 'Bad Request: too Many Requests: retry after 8'}

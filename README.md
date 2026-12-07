@@ -17,10 +17,9 @@ Repository ini belum merupakan rilis produksi yang terverifikasi.
   ZIP, 7z, dan TAR.GZ sudah diuji dengan arsip nyata secara lokal; RAR belum diuji.
 - Dialog password: minta password, coba lagi jika keliru, atau `/cancel` tanpa
   mengunggah ulang arsip. 7z AES memakai py7zr; ZIP klasik/AES sudah diuji.
-- Foto/video yang didukung dikirim sebagai media dengan preview; file lain sebagai
-  dokumen jika hasilnya paling banyak 30 file.
-- Lebih dari 30 file hasil dikemas menjadi ZIP terpisah secara otomatis. Tiap ZIP
-  dapat dibuka sendiri dan menyimpan jalur folder file di dalamnya.
+- Foto dan video yang didukung dikirim dengan preview saat dikirim satu per satu.
+- Jika total hasil melebihi 30 file, gambar dikemas ke ZIP. Video dan file lain
+  tetap dikirim satu per satu.
 - File hasil di atas 2.000 MB dibagi menjadi bagian maksimal 1.900 MB.
 - Pendaftaran pemilik melalui pesan sekali pakai ke bot sendiri.
 - Perintah bantuan, status proses, dan pembatalan.
@@ -60,7 +59,7 @@ arsip 2 GB. Lihat [dokumentasi Telegram](https://core.telegram.org/bots/api#usin
 | Total hasil ekstraksi | 20.000.000.000 byte |
 | Jumlah file biasa | 10.000 per arsip |
 | Jumlah entri, termasuk folder | 30.000 per arsip |
-| Kemasan ZIP otomatis | Lebih dari 30 file hasil |
+| Kemasan ZIP gambar otomatis | Lebih dari 30 file hasil, dihitung dari semua jenis file |
 | Ukuran satu paket ZIP hasil | 1.900.000.000 byte |
 | Pekerjaan bersamaan | 1, tanpa antrean |
 | Waktu ekstraksi | Maksimal 1 jam |
@@ -238,8 +237,11 @@ pekerjaan. Pesan password dan caption tetap berada dalam riwayat chat Telegram.
 
 ### ZIP hasil otomatis
 
-Jika ekstraksi menghasilkan lebih dari 30 file, bot mengirim `hasil-001.zip`,
-`hasil-002.zip`, dan seterusnya sesuai ukuran hasil. Buka setiap ZIP secara terpisah
+Jika total hasil ekstraksi melebihi 30 file, bot mengemas gambar ke
+`hasil-001.zip`, `hasil-002.zip`, dan seterusnya sesuai ukuran gambar.
+Format gambar untuk ZIP meliputi JPG, JPEG, PNG, WEBP, GIF, BMP, TIF, TIFF, HEIC,
+HEIF, dan AVIF. Setelah ZIP gambar, bot mengirim video dan file lain satu per satu.
+Jika arsip hanya berisi video, bot langsung mengirim video. Buka setiap ZIP secara terpisah
 dan ekstrak ke folder tujuan yang sama untuk menyatukan hasil. Bot membuat dan
 menghapus setiap paket secara bergiliran. ZIP menyimpan isi file tanpa kompresi ulang.
 File yang terlalu besar untuk masuk paket dikirim terpisah. Jika ukurannya melebihi
@@ -303,7 +305,8 @@ ulang dapat menghasilkan dokumen duplikat untuk hasil yang sebelumnya sudah masu
 
 1. Belum ada pengujian dari Telegram asli sampai hasil diterima, termasuk transfer 2 GB.
 2. Pemasangan Docker dan SELinux AlmaLinux 10.2 belum diuji di VPS nyata.
-3. Belum ada antrean, resume setelah restart, atau retry pengiriman per file.
+3. Pengiriman mengulang permintaan saat Telegram memberi `retry_after`, maksimal
+   tiga kali per permintaan. Antrean dan kelanjutan setelah restart belum tersedia.
 4. Pembatalan menunggu permintaan Telegram yang sudah berjalan. Timeout unduh/unggah
    masing-masing 30/60 menit; retry dapat menambah waktu tunggu.
 5. Status belum menampilkan persentase, kecepatan transfer, atau estimasi selesai.
